@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/wearemojo/mojo-public-go/lib/httpclient"
@@ -103,6 +104,7 @@ func (c *Client) GetCheckoutSession(ctx context.Context, sessionID string) (*Che
 
 type Subscription struct {
 	SubscriptionID string             `json:"subscription_id"`
+	Metadata       map[string]string  `json:"metadata"`
 	Status         SubscriptionStatus `json:"status"`
 	Items          []SubscriptionItem `json:"items"`
 }
@@ -142,6 +144,19 @@ func (c *Client) GetSubscription(ctx context.Context, subscriptionID string) (*S
 	return res.Subscription, nil
 }
 
+type UpdatePaymentMethodURL struct {
+	URL string `json:"url"`
+}
+
+func (c *Client) CreateUpdatePaymentMethodURL(ctx context.Context, subscriptionID string) (*UpdatePaymentMethodURL, error) {
+	var res UpdatePaymentMethodURL
+	// Flex rejects an empty body, so send an empty object
+	if err := c.client.Do(ctx, "POST", fmt.Sprintf("/v1/subscriptions/%s/update_payment_method_url", subscriptionID), nil, struct{}{}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 type CancelSubscriptionRequest struct {
 	Subscription CancelSubscriptionParams `json:"subscription"`
 }
@@ -156,4 +171,28 @@ func (c *Client) CancelSubscription(ctx context.Context, subscriptionID string, 
 		return nil, err
 	}
 	return res.Subscription, nil
+}
+
+type subscriptionsResponse struct {
+	Subscriptions []Subscription `json:"subscriptions"`
+}
+
+// maxListLimit is the largest page Flex returns
+const maxListLimit = 100
+
+// Flex returns no "has more" flag, so a page shorter than the limit is the last
+func (c *Client) ListCustomerSubscriptions(ctx context.Context, customerID string) ([]Subscription, error) {
+	var subscriptions []Subscription
+	params := url.Values{"customer": []string{customerID}, "limit": []string{strconv.Itoa(maxListLimit)}}
+	for {
+		var res subscriptionsResponse
+		if err := c.client.Do(ctx, "GET", "/v1/subscriptions", params, nil, &res); err != nil {
+			return nil, err
+		}
+		subscriptions = append(subscriptions, res.Subscriptions...)
+		if len(res.Subscriptions) < maxListLimit {
+			return subscriptions, nil
+		}
+		params.Set("starting_after", res.Subscriptions[len(res.Subscriptions)-1].SubscriptionID)
+	}
 }
