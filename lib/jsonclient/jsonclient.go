@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wearemojo/mojo-public-go/lib/cher"
+	"github.com/wearemojo/mojo-public-go/lib/merr"
 	"github.com/wearemojo/mojo-public-go/lib/version"
 )
 
@@ -67,12 +68,12 @@ func NewClient(baseURL string, client *http.Client) *Client {
 
 // Do executes an HTTP request against the configured server.
 func (c *Client) Do(ctx context.Context, method, path string, params url.Values, src, dst any, requestModifiers ...func(r *http.Request)) error {
-	return c.do(ctx, method, path, nil, params, src, defaultJSONHandler(dst, method, path), requestModifiers...)
+	return c.do(ctx, method, path, nil, params, src, defaultJSONHandler(ctx, dst, method, path), requestModifiers...)
 }
 
 // DoWithHeaders executes an HTTP request against the configured server with custom headers.
 func (c *Client) DoWithHeaders(ctx context.Context, method, path string, headers http.Header, params url.Values, src, dst any, requestModifiers ...func(r *http.Request)) error {
-	return c.do(ctx, method, path, headers, params, src, defaultJSONHandler(dst, method, path), requestModifiers...)
+	return c.do(ctx, method, path, headers, params, src, defaultJSONHandler(ctx, dst, method, path), requestModifiers...)
 }
 
 // DoWithHandler executes an HTTP request against the configured server,
@@ -208,7 +209,7 @@ func handleResponseWith(res *http.Response,
 	})
 }
 
-func defaultJSONHandler(dst any, method, path string) ResponseBodyHandler {
+func defaultJSONHandler(ctx context.Context, dst any, method, path string) ResponseBodyHandler {
 	return func(res *http.Response) error {
 		if dst == nil {
 			return nil
@@ -219,7 +220,37 @@ func defaultJSONHandler(dst any, method, path string) ResponseBodyHandler {
 		err := json.UnmarshalDecode(jsontext.NewDecoder(res.Body), dst)
 		if errors.Is(err, io.EOF) {
 			return ErrNoResponse
-		} else if err != nil {
+		}
+
+		// A body cut off mid-stream is a transport failure, not a bad payload.
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return ClientTransportError{method, path, "response body truncated", io.ErrUnexpectedEOF}
+		}
+
+		// The decode error is not kept as a reason: its message can echo
+		// values from the response body.
+		if semanticErr, ok := errors.AsType[*json.SemanticError](err); ok {
+			meta := merr.M{"name": string(semanticErr.JSONPointer), "host": res.Request.URL.Host, "method": method}
+
+			// both are documented as potentially unknown
+			if semanticErr.GoType != nil {
+				meta["expected"] = semanticErr.GoType.Kind().String()
+			}
+			if semanticErr.JSONKind != 0 {
+				meta["actual"] = semanticErr.JSONKind.String()
+			}
+
+			return merr.New(ctx, "response_decode_failed", meta)
+		}
+		if syntacticErr, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
+			meta := merr.M{"offset": syntacticErr.ByteOffset, "host": res.Request.URL.Host, "method": method}
+			if syntacticErr.JSONPointer != "" {
+				meta["name"] = string(syntacticErr.JSONPointer)
+			}
+
+			return merr.New(ctx, "response_decode_failed", meta)
+		}
+		if err != nil {
 			return ClientTransportError{method, path, "could not unmarshal", err}
 		}
 		return nil

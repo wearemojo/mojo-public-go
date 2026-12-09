@@ -1,12 +1,14 @@
 package jsonclient
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"testing"
 
 	"github.com/matryer/is"
 	"github.com/wearemojo/mojo-public-go/lib/cher"
+	"github.com/wearemojo/mojo-public-go/lib/merr"
 	"gopkg.in/h2non/gock.v1"
 )
 
@@ -205,4 +207,48 @@ func TestErrorCatching(t *testing.T) {
 	is.True(err != nil)
 	is.Equal("internal_server_error", err.(cher.E).Code) //nolint:errorlint,forcetypeassert // required for test
 	is.True(gock.IsDone())
+}
+
+func TestResponseDecodeFailure(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		wantMeta merr.M
+	}{
+		{
+			name:     "wrong type",
+			body:     `{"case":{"status":{"name":"open"}}}`,
+			wantMeta: merr.M{"name": "/case/status", "expected": "string", "actual": "{", "host": "coo.va", "method": "GET"},
+		},
+		{
+			name:     "malformed",
+			body:     `{"email":}`,
+			wantMeta: merr.M{"name": "/email", "offset": int64(9), "host": "coo.va", "method": "GET"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			is := is.New(t)
+
+			defer gock.Off()
+
+			gock.New("http://coo.va/").Get("/test").Reply(http.StatusOK).BodyString(test.body)
+
+			client := NewClient("http://coo.va/", nil)
+			gock.InterceptClient(client.Client)
+
+			var response struct {
+				Case struct {
+					Status string `json:"status"`
+				} `json:"case"`
+			}
+			err := client.Do(t.Context(), "GET", "test", nil, nil, &response)
+
+			mErr, ok := errors.AsType[merr.E](err)
+			is.True(ok)
+			is.Equal(mErr.Code, merr.Code("response_decode_failed"))
+			is.Equal(mErr.Meta, test.wantMeta)
+			is.Equal(len(mErr.Reasons), 0)
+		})
+	}
 }
